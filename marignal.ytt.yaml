@@ -1,0 +1,255 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: marginal
+---
+apiVersion: marginal.flatheadmill.com/v1
+kind: MarginalJob
+metadata:
+  name: pageserver
+  namespace: marginal
+spec:
+  apiVersion: v1
+  kind: Node
+  objectFilter:
+    matchExpressions:
+    - key: node-role.kubernetes.io/pageserver
+      operator: Exists
+  jobTemplateDefaults:
+    backoffLimit: 2
+    ttlSecondsAfterFinished: 3600
+  jobTemplates:
+  - name: deleted
+    executeHookOnEvent: [ Deleted ]
+    env: |
+      [{
+        MARGINAL_OBJECT_METADATA: (.metadata | @json)
+      }]
+    spec:
+      template:
+        spec:
+          serviceAccountName: marginal-neon-node
+          restartPolicy: Never
+          containers:
+          - name: delete
+            image: ghcr.io/flatheadmill/vaporwave-job:latest
+            command: [ zsh, -c ]
+            args:
+            - |
+                hostname=$(jq -r '.labels["kubernetes.io/hostname"]' <<< $MARGINAL_OBJECT_METADATA)
+                for disk in pageserver-0; do
+                  kubectl delete pv ${hostname}-${disk}
+                done
+  - name: added
+    executeHookOnEvent: [ Added ]
+    patch: |
+      .spec.template.spec.nodeSelector["kubernetes.io/hostname"] = $object.metadata.labels["kubernetes.io/hostname"]
+    spec:
+      template:
+        spec:
+          hostNetwork: true
+          hostPID: true
+          serviceAccountName: marginal-neon-node
+          tolerations:
+          - key: node-role.kubernetes.io/pageserver
+            operator: Exists
+            effect: NoSchedule
+          restartPolicy: Never
+          containers:
+          - name: hello
+            image: ghcr.io/flatheadmill/vaporwave-job:latest
+            securityContext:
+              privileged: true
+            command: [ zsh, -c ]
+            args:
+            - |
+                if ! chroot /host which zfs; then
+                  chroot /host apt-get update
+                  chroot /host apt-get install -y zfsutils-linux
+                fi
+                if ! chroot /host zpool list tank >/dev/null 2>&1; then
+                   chroot /host bash -c 'zpool create -o ashift=12 -O compression=off -O atime=off -O relatime=off tank /dev/disk/by-id/google-local-nvme-ssd-*'
+                fi
+                if ! chroot /host zfs list tank/pageserver-0 >/dev/null 2>&1; then
+                  chroot /host zfs create -o quota=2T -o mountpoint=/mnt/disks/pageserver-0 tank/pageserver-0
+                fi
+                if ! nsenter --mount=/proc/1/ns/mnt mountpoint -q /mnt/disks/pageserver-0; then
+                  nsenter --mount=/proc/1/ns/mnt zfs mount tank/pageserver-0
+                fi
+                if ! chroot /host zfs list tank/pageserver-1 >/dev/null 2>&1; then
+                  chroot /host zfs create -o quota=2T -o mountpoint=/mnt/disks/pageserver-1 tank/pageserver-1
+                fi
+                if ! nsenter --mount=/proc/1/ns/mnt mountpoint -q /mnt/disks/pageserver-1; then
+                  nsenter --mount=/proc/1/ns/mnt zfs mount tank/pageserver-1
+                fi
+                chroot /host zpool status
+                chroot /host zpool list
+                chroot /host ls /mnt/disks
+                nsenter --mount=/proc/1/ns/mnt df -h /mnt/disks/pageserver-0
+                nsenter --mount=/proc/1/ns/mnt df -h /mnt/disks/pageserver-1
+                kubectl version
+                hostname=$(hostname)
+                for disk size in pageserver-0 2Ti; do
+                {
+                  cat | kubectl apply -f -
+                } << EOF
+                  apiVersion: v1
+                  kind: PersistentVolume
+                  metadata:
+                    name: ${hostname}-${disk}
+                  spec:
+                    capacity:
+                      storage: ${size}
+                    volumeMode: Filesystem
+                    accessModes:
+                    - ReadWriteOnce
+                    persistentVolumeReclaimPolicy: Retain
+                    storageClassName: ${disk%-*}
+                    local:
+                      path: /mnt/disks/${disk}
+                    nodeAffinity:
+                      required:
+                        nodeSelectorTerms:
+                        - matchExpressions:
+                          - key: kubernetes.io/hostname
+                            operator: In
+                            values:
+                            - ${hostname}
+                EOF
+                done
+            volumeMounts:
+            - name: host
+              mountPath: /host
+          volumes:
+          - name: host
+            hostPath:
+              path: /
+---
+apiVersion: marginal.flatheadmill.com/v1
+kind: MarginalJob
+metadata:
+  name: postgresql
+  namespace: marginal
+spec:
+  apiVersion: v1
+  kind: Node
+  objectFilter:
+    matchExpressions:
+    - key: node-role.kubernetes.io/postgresql
+      operator: Exists
+  jobTemplateDefaults:
+    backoffLimit: 2
+    ttlSecondsAfterFinished: 3600
+  jobTemplates:
+  - name: added
+    executeHookOnEvent: [ Added ]
+    env: |
+      [{
+        name: "MARGINAL_OBJECT_METADATA",
+        value: (.metadata | @json)
+      }]
+    patch: |
+      .spec.template.spec.nodeSelector["kubernetes.io/hostname"] = $object.metadata.labels["kubernetes.io/hostname"]
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 3600
+      template:
+        spec:
+          hostNetwork: true
+          hostPID: true
+          serviceAccountName: marginal-neon-node
+          tolerations:
+          - key: node-role.kubernetes.io/postgresql
+            operator: Exists
+            effect: NoSchedule
+          restartPolicy: Never
+          containers:
+          - name: added
+            image: ghcr.io/flatheadmill/vaporwave-job:latest
+            securityContext:
+              privileged: true
+            command: [ zsh, -c ]
+            args:
+            - |
+                if ! chroot /host which zfs; then
+                  chroot /host apt-get update
+                  chroot /host apt-get install -y zfsutils-linux
+                fi
+                if ! chroot /host zpool list tank >/dev/null 2>&1; then
+                   chroot /host bash -c 'zpool create -o ashift=12 -O compression=off -O atime=off -O relatime=off tank /dev/disk/by-id/google-local-nvme-ssd-*'
+                fi
+                if ! chroot /host zfs list tank/postgresql >/dev/null 2>&1; then
+                  chroot /host zfs create -o mountpoint=/mnt/disks/postgresql tank/postgresql
+                fi
+                if ! nsenter --mount=/proc/1/ns/mnt mountpoint -q /mnt/disks/postgresql; then
+                  nsenter --mount=/proc/1/ns/mnt zfs mount tank/postgresql
+                fi
+                chroot /host zpool status
+                chroot /host zpool list
+                chroot /host ls /mnt/disks
+                nsenter --mount=/proc/1/ns/mnt df -h /mnt/disks/postgresql
+                kubectl version
+                hostname=$(hostname)
+                for disk size in postgresql 6Ti; do
+                {
+                  cat | kubectl apply -f -
+                } <<EOF
+                  apiVersion: v1
+                  kind: PersistentVolume
+                  metadata:
+                    name: ${hostname}-${disk}
+                  spec:
+                    capacity:
+                      storage: ${size}
+                    volumeMode: Filesystem
+                    accessModes:
+                    - ReadWriteOnce
+                    persistentVolumeReclaimPolicy: Retain
+                    storageClassName: $disk
+                    local:
+                      path: /mnt/disks/${disk}
+                    nodeAffinity:
+                      required:
+                        nodeSelectorTerms:
+                        - matchExpressions:
+                          - key: kubernetes.io/hostname
+                            operator: In
+                            values:
+                            - ${hostname}
+                EOF
+                done
+            volumeMounts:
+            - name: host
+              mountPath: /host
+          volumes:
+          - name: host
+            hostPath:
+              path: /
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: marginal-neon-node
+  namespace: marginal
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: marginal-neon-node
+rules:
+- apiGroups: [""]
+  resources: ["persistentvolumes"]
+  verbs: ["create", "get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: marginal-neon-node
+subjects:
+- kind: ServiceAccount
+  name: marginal-neon-node
+  namespace: marginal
+roleRef:
+  kind: ClusterRole
+  name: marginal-neon-node
+  apiGroup: rbac.authorization.k8s.io

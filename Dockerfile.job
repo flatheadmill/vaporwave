@@ -1,0 +1,9 @@
+FROM ubuntu:noble AS fetch
+RUN apt-get update && apt-get upgrade -y && apt-get install -y curl
+RUN curl -sL -o /usr/local/bin/kubectl https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl && chmod 755 /usr/local/bin/kubectl
+
+FROM ubuntu:noble
+RUN apt-get update && apt-get upgrade -y && apt-get install -y zsh
+COPY --from=fetch /usr/local/bin/kubectl /usr/local/bin/kubectl
+
+LABEL org.opencontainers.image.source=https://github.com/flatheadmill/vaporwave
